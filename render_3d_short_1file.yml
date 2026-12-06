@@ -1,0 +1,154 @@
+name: Render 3D Evolution Short (20 Parallel Workers + Release)
+
+on:
+  workflow_dispatch:
+    inputs:
+      quality:
+        description: "Render quality preset"
+        required: true
+        default: "1080p_hd"
+        type: choice
+        options:
+          - 1080p_hd
+          - 720p_fast
+      release_tag:
+        description: "GitHub Release tag for the finished MP4"
+        required: true
+        default: "evolution-3d-short"
+  push:
+    branches: [ main, master ]
+
+permissions:
+  contents: write
+
+env:
+  PACK_URL: "https://drive.usercontent.google.com/download?id=1znw6xTmzrEbQFgaGAx5hnGuSyQBCjL7a&export=download&confirm=t"
+
+jobs:
+  render-shards:
+    name: Render Worker ${{ matrix.shard }} / 19
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Add 8GB swap buffer
+        run: |
+          sudo fallocate -l 8G /mnt/swapfile || sudo dd if=/dev/zero of=/mnt/swapfile bs=1M count=8192
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile
+          sudo swapon /mnt/swapfile || true
+
+      - name: Download and extract render pack
+        run: |
+          curl -fSL --retry 3 --retry-delay 5 "$PACK_URL" -o /tmp/pack.zip
+          unzip -oq /tmp/pack.zip -d /tmp/pack
+          SCRIPT=$(find /tmp/pack -maxdepth 3 -name "render_evolution_hd.py" | head -n 1)
+          echo "RENDER_SCRIPT=$SCRIPT" >> "$GITHUB_ENV"
+
+      - name: Install Blender 4.2 LTS & Pillow
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libxrender1 libxi6 libxkbcommon0 libsm6 libgl1 libglu1-mesa fonts-dejavu-core curl xz-utils unzip
+          BLENDER_URLS=(
+            "https://download.blender.org/release/Blender4.2/blender-4.2.3-linux-x64.tar.xz"
+            "https://ftp.nluug.nl/pub/graphics/blender/release/Blender4.2/blender-4.2.3-linux-x64.tar.xz"
+            "https://mirror.clarkson.edu/blender/release/Blender4.2/blender-4.2.3-linux-x64.tar.xz"
+          )
+          DOWNLOADED=0
+          for URL in "${BLENDER_URLS[@]}"; do
+            if curl -fL --retry 3 --retry-delay 5 -A "Mozilla/5.0" "$URL" -o /tmp/blender.tar.xz; then
+              DOWNLOADED=1
+              break
+            fi
+          done
+          if [ "$DOWNLOADED" -ne 1 ]; then exit 1; fi
+          tar -xf /tmp/blender.tar.xz -C /tmp
+          mv /tmp/blender-4.2.3-linux-x64 /tmp/blender
+          /tmp/blender/4.2/python/bin/python3.11 -m pip install -q pillow
+
+      - name: Render 3D Cycles Frame Shard (1 of 20)
+        run: |
+          if [ "${{ inputs.quality }}" = "720p_fast" ]; then
+            W=720; H=1280; FPS=24; SAMPLES=16
+          else
+            W=1080; H=1920; FPS=30; SAMPLES=32
+          fi
+          TOTAL=$((58 * FPS))
+          WORKERS=20
+          CHUNK=$(( (TOTAL + WORKERS - 1) / WORKERS ))
+          START=$(( ${{ matrix.shard }} * CHUNK ))
+          END=$(( START + CHUNK - 1 ))
+          if [ $START -ge $TOTAL ]; then mkdir -p frames_shard; exit 0; fi
+          if [ $END -ge $TOTAL ]; then END=$((TOTAL - 1)); fi
+          echo "Worker ${{ matrix.shard }}/19: frames $START..$END of $TOTAL at ${W}x${H} ${FPS}fps (${SAMPLES} samples)"
+          /tmp/blender/blender -b -noaudio --python "$RENDER_SCRIPT" -- \
+            --start $START --end $END --fps $FPS --width $W --height $H \
+            --samples $SAMPLES --denoise 1 --outdir frames_shard
+
+      - name: Upload Rendered Frame Shard
+        uses: actions/upload-artifact@v4
+        with:
+          name: frames-shard-${{ matrix.shard }}
+          path: frames_shard/frame_*.png
+          retention-days: 3
+          if-no-files-found: error
+
+  assemble-video:
+    name: Stitch HD MP4 & Publish GitHub Release
+    needs: render-shards
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download and extract render pack
+        run: |
+          curl -fSL --retry 3 --retry-delay 5 "$PACK_URL" -o /tmp/pack.zip
+          unzip -oq /tmp/pack.zip -d /tmp/pack
+          echo "ASSEMBLE_SCRIPT=$(find /tmp/pack -maxdepth 3 -name 'assemble_hd_short.py' | head -n 1)" >> "$GITHUB_ENV"
+          echo "VO_WAV=$(find /tmp/pack -maxdepth 3 -name 'evolution_story_vo.wav' | head -n 1)" >> "$GITHUB_ENV"
+
+      - name: Download All 20 Frame Shards
+        uses: actions/download-artifact@v4
+        with:
+          pattern: frames-shard-*
+          path: all_frames
+          merge-multiple: true
+
+      - name: Install ffmpeg & Pillow
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-dejavu-core python3-pil
+
+      - name: Assemble Final 3D Short MP4
+        run: |
+          FPS=30
+          QUALITY="${{ inputs.quality }}"
+          if [ "$QUALITY" = "720p_fast" ]; then FPS=24; else QUALITY="1080p_hd"; fi
+          OUT_MP4="evolution_3d_short_${QUALITY}.mp4"
+          python3 "$ASSEMBLE_SCRIPT" all_frames "$VO_WAV" "$OUT_MP4" $FPS
+          echo "OUT_MP4=$OUT_MP4" >> "$GITHUB_ENV"
+
+      - name: Publish Final MP4 to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.release_tag || 'evolution-3d-short' }}
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "3D Evolution Short ($TAG)" --notes "Rendered via 20 parallel GitHub Actions workers."
+          fi
+          gh release upload "$TAG" "$OUT_MP4" --clobber
+
+      - name: Upload Final MP4 as Backup Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: evolution-3d-short-mp4
+          path: ${{ env.OUT_MP4 }}
+          retention-days: 30
